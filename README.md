@@ -142,8 +142,8 @@ CI on Linux and macOS.
 
 | module        | tests | covers                                                                                                                                        |
 | ------------- | ----: | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `classify.rs` |    65 | working/waiting/blocked/idle from screen text, titles and hook state; screen correcting stale hooks; attributing nvim windows (side by side and stacked) to agents; dialogs, transcript view, wide characters, false positives from quoted text and prose |
-| `detect.rs`   |    15 | finding claude/codex in process trees (direct, nested in nvim, via interpreters, both in one pane, agent run as another's tool), `ps` parsing |
+| `classify.rs` |    73 | working/waiting/blocked/idle from screen text, titles and hook state; screen correcting stale hooks; attributing nvim windows (side by side and stacked) to agents; dialogs, transcript view, wide characters, false positives from quoted text and prose |
+| `detect.rs`   |    19 | finding claude/codex in process trees (direct, nested in nvim, via interpreters, both in one pane, agent run as another's tool), `ps` parsing |
 | `app.rs`      |    12 | done debounce, session grouping, j/k selection skipping headers, selection kept across refreshes, each agent's signals in a shared pane, unknown state not marked done, holding state through transcript view |
 | `toggle.rs`   |     4 | finding the sidebar pane, collapse/expand width, default collapsed width per side                                                             |
 | `ui.rs`       |     4 | highlight only while focused, collapsed-mode selection, title cleanup                                                                         |
@@ -243,7 +243,7 @@ Per agent, signals are consulted in order:
 ### Hook integration (optional, most accurate)
 
 Have the agents report state themselves by setting the `@agent_state` pane
-option (`working` | `waiting` | `blocked` | `idle` | `done`; unset it to fall back to
+option (`working` | `blocked` | `idle` | `done`; unset it to fall back to
 scraping). Strongly recommended when agents run inside nvim: the terminal
 title never reaches tmux there, so hooks and the screen are the only signals.
 
@@ -293,8 +293,9 @@ screen still corrects them when it's clear: a dialog on screen means blocked,
 visible work clears a stale blocked, and claude's empty input box with no
 work showing clears a stale working or blocked. Claude's "Waiting for N
 background agent(s) to finish" status, right above its input box, shows as
-waiting whatever the hook says, since its Stop hook fires before the background
-work ends. A hidden nvim buffer is
+waiting over any hook but blocked, since its Stop hook fires before the
+background work ends; a spinner there clears a stale done or idle, since claude
+resumes on its own when that work ends. A hidden nvim buffer is
 read over RPC, so this works there too; when no screen can be read at all,
 the hook is trusted as is.
 

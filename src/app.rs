@@ -12,7 +12,7 @@ use crate::classify::{AgentState, agent_regions, resolve_state};
 use crate::detect::{AgentKind, find_agents, nvim_chain, ps_snapshot};
 use crate::{nvim, tmux, toggle, ui};
 
-/// Cap on how long the Working→Done debounce (see `next_state`) can lag a
+/// Cap on how long the Working/Waiting→Done debounce (see `next_state`) can lag a
 /// slow user-configured `@agents-interval` — an agent awaiting its second
 /// confirming Idle read is rechecked on this cadence instead of waiting out
 /// the full interval.
@@ -34,10 +34,10 @@ pub enum Row {
     Agent(usize),
 }
 
-/// Idle after Working means the agent finished a task → Done. Done sticks
-/// until the agent starts working again (or blocks). A single-tick Idle
-/// reading right after Working is held over as Working instead of flashing
-/// Done — a real stop reads Idle again next tick and confirms the flip.
+/// Idle after Working or Waiting means the agent finished a task → Done. Done
+/// sticks until the agent starts working again (or blocks). A single-tick Idle
+/// reading right after either is held over instead of flashing Done — a real
+/// stop reads Idle again next tick and confirms the flip.
 fn next_state(
     raw: AgentState,
     prev_state: Option<AgentState>,

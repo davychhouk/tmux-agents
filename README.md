@@ -291,8 +291,8 @@ Hooks can go stale (claude skips `Stop` when you interrupt with Esc), so the
 screen still corrects them when it's clear: a dialog on screen means blocked,
 visible work clears a stale blocked, and claude's empty input box with no
 work showing clears a stale working or blocked. Claude's "Waiting for N
-background agent(s) to finish" line overrides done or idle, since its Stop
-hook fires before the background work ends. A hidden nvim buffer is
+background agent(s) to finish" status, right above its input box, overrides
+done or idle, since its Stop hook fires before the background work ends. A hidden nvim buffer is
 read over RPC, so this works there too; when no screen can be read at all,
 the hook is trusted as is.
 

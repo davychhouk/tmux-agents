@@ -9,7 +9,7 @@ use ratatui::crossterm::execute;
 use ratatui::widgets::ListState;
 
 use crate::classify::{AgentState, agent_regions, resolve_state};
-use crate::detect::{AgentKind, ancestry, find_agents, ps_snapshot};
+use crate::detect::{AgentKind, find_agents, nvim_chain, ps_snapshot};
 use crate::{nvim, tmux, toggle, ui};
 
 /// Cap on how long the Working→Done debounce (see `next_state`) can lag a
@@ -139,13 +139,14 @@ fn refresh(
         for &kind in &kinds {
             let id = format!("{}/{}", pane.id, kind.label());
             // Inside nvim, the agent's own terminal buffer beats tmux's view of the pane.
-            let own = found
+            let nvim_screen = found
                 .iter()
                 .find(|&&(k, _)| k == kind)
-                .and_then(|&(_, pid)| nvim::screen(pid, &ancestry(&procs, pid)));
+                .and_then(|&(_, pid)| pid)
+                .and_then(|pid| nvim::screen(pid, &nvim_chain(&procs, pane.pid, pid)?));
             let mut signals = signals(&pane, kind, &kinds, &text, &regions);
-            if let Some(own) = &own {
-                signals.1 = own;
+            if let Some(screen) = &nvim_screen {
+                signals.1 = screen;
             }
             let (raw, state) = evaluate(
                 signals,

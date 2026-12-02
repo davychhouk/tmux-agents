@@ -90,9 +90,10 @@ fn parse_ps(out: &str) -> Vec<Proc> {
 }
 
 /// Every agent kind at `root` or below with its pid, e.g. claude and codex as
-/// two terminal buffers in one nvim. An agent's own descendants are its tools
-/// (claude running `codex exec`), so the walk stops at each agent.
-pub fn find_agents(procs: &[Proc], root: u32) -> Vec<(AgentKind, u32)> {
+/// two terminal buffers in one nvim; no pid when a kind runs more than once,
+/// since one row can't tell which is which. An agent's own descendants are
+/// its tools (claude running `codex exec`), so the walk stops at each agent.
+pub fn find_agents(procs: &[Proc], root: u32) -> Vec<(AgentKind, Option<u32>)> {
     let mut found = Vec::new();
     let mut queue = vec![root];
     while let Some(pid) = queue.pop() {
@@ -107,12 +108,39 @@ pub fn find_agents(procs: &[Proc], root: u32) -> Vec<(AgentKind, u32)> {
         queue.extend(procs.iter().filter(|p| p.ppid == pid).map(|p| p.pid));
     }
     found.sort_unstable();
-    found.dedup_by_key(|&mut (kind, _)| kind);
-    found
+    let mut agents: Vec<(AgentKind, Option<u32>)> = Vec::new();
+    for (kind, pid) in found {
+        match agents.last_mut() {
+            Some((k, p)) if *k == kind => *p = None,
+            _ => agents.push((kind, Some(pid))),
+        }
+    }
+    agents
+}
+
+/// `agent` and its ancestors up to the pane's `root`, if an nvim sits between
+/// them: the agent runs in one of that nvim's terminal buffers. An nvim above
+/// the pane (tmux started inside nvim) doesn't count.
+pub fn nvim_chain(procs: &[Proc], root: u32, agent: u32) -> Option<Vec<u32>> {
+    let mut chain = ancestry(procs, agent);
+    chain.truncate(chain.iter().position(|&pid| pid == root)? + 1);
+    chain[1..]
+        .iter()
+        .any(|&pid| {
+            procs.iter().any(|p| {
+                p.pid == pid
+                    && p.command
+                        .split_whitespace()
+                        .next()
+                        .and_then(|argv0| argv0.rsplit('/').next())
+                        == Some("nvim")
+            })
+        })
+        .then_some(chain)
 }
 
 /// `pid` and its ancestors, nearest first.
-pub fn ancestry(procs: &[Proc], pid: u32) -> Vec<u32> {
+fn ancestry(procs: &[Proc], pid: u32) -> Vec<u32> {
     std::iter::successors(Some(pid), |&pid| {
         procs
             .iter()
@@ -130,6 +158,32 @@ mod tests {
 
     fn kinds(procs: &[Proc]) -> Vec<AgentKind> {
         find_agents(procs, 10).into_iter().map(|(k, _)| k).collect()
+    }
+
+    #[test]
+    fn nvim_chain_stops_at_pane_root() {
+        let procs = vec![
+            p(5, 1, "tmux"),
+            p(10, 5, "fish"),
+            p(20, 10, "nvim"),
+            p(21, 20, "/nix/store/x/bin/nvim --embed"),
+            p(30, 21, "fish"),
+            p(40, 30, "claude"),
+        ];
+        assert_eq!(nvim_chain(&procs, 10, 40), Some(vec![40, 30, 21, 20, 10]));
+    }
+
+    #[test]
+    fn nvim_chain_none_outside_nvim() {
+        let procs = vec![p(10, 1, "fish"), p(20, 10, "claude")];
+        assert_eq!(nvim_chain(&procs, 10, 20), None);
+    }
+
+    #[test]
+    fn nvim_chain_ignores_nvim_above_pane() {
+        // tmux started from an nvim terminal: every pane inherits its $NVIM.
+        let procs = vec![p(3, 1, "nvim"), p(10, 3, "fish"), p(20, 10, "claude")];
+        assert_eq!(nvim_chain(&procs, 10, 20), None);
     }
 
     #[test]
@@ -199,6 +253,8 @@ mod tests {
         // Both would write the same per-kind hook option; one row.
         let procs = vec![p(10, 1, "nvim"), p(20, 10, "claude"), p(21, 10, "claude")];
         assert_eq!(kinds(&procs), [AgentKind::Claude]);
+        // No pid: the row can't pick one buffer's screen.
+        assert_eq!(find_agents(&procs, 10), [(AgentKind::Claude, None)]);
     }
 
     #[test]

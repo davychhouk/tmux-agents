@@ -5,27 +5,42 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Budget for one agent's whole read: `ps`, `stty` and the nvim RPC together.
 const TIMEOUT: Duration = Duration::from_millis(300);
-/// How long an nvim that timed out is left alone, so a stuck one can't stall every tick.
+/// How long an agent whose read timed out is left alone, so a stuck nvim or pty can't stall every tick.
 const COOLDOWN: Duration = Duration::from_secs(10);
-/// Sockets of nvims that timed out, with when.
-static TIMED_OUT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// Agents whose read timed out, with when.
+static TIMED_OUT: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
 
-// Not in std; values from the platform headers.
+// Not in std; values from the platform headers. Elsewhere no flag: a wrong bit means another flag.
 #[cfg(target_os = "macos")]
 const O_NOCTTY: i32 = 0x20000;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 const O_NOCTTY: i32 = 0o400;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const O_NOCTTY: i32 = 0;
 
 /// Last 40 lines of the nvim terminal buffer running `agent`: its own screen,
 /// readable even while the buffer is hidden (#21). `chain` is the agent and
 /// its ancestors; the buffer's job may be a shell above the agent.
 pub fn screen(agent: u32, chain: &[u32]) -> Option<String> {
-    let (socket, tty) = job_env(agent)?;
-    if cooling_down(&socket) {
+    if cooling_down(agent) {
         return None;
     }
-    let rows = tty_rows(&tty)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let screen = read_screen(agent, chain, deadline);
+    if screen.is_none()
+        && Instant::now() >= deadline
+        && let Ok(mut timed_out) = TIMED_OUT.lock()
+    {
+        timed_out.push((agent, Instant::now()));
+    }
+    screen
+}
+
+fn read_screen(agent: u32, chain: &[u32], deadline: Instant) -> Option<String> {
+    let (socket, tty) = job_env(agent, deadline)?;
+    let rows = tty_rows(&tty, deadline)?;
     let pids = chain
         .iter()
         .map(u32::to_string)
@@ -35,29 +50,28 @@ pub fn screen(agent: u32, chain: &[u32]) -> Option<String> {
     let expr = format!(
         r#"luaeval("(function(pids, rows) for _, b in ipairs(vim.api.nvim_list_bufs()) do if vim.tbl_contains(pids, vim.b[b].terminal_job_pid) then return table.concat(vim.api.nvim_buf_get_lines(b, -rows - 1, -1, false), '\\n') end end return '' end)(_A[1], _A[2])", [[{pids}], {rows}])"#
     );
-    let start = Instant::now();
-    let out = run(Command::new("nvim")
-        .args([
-            "--clean",
-            "--headless",
-            "--server",
-            &socket,
-            "--remote-expr",
-            &expr,
-        ])
-        .stdin(Stdio::null()));
-    if out.is_none() && start.elapsed() >= TIMEOUT {
-        TIMED_OUT.lock().ok()?.push((socket, Instant::now()));
-    }
-    screen_tail(&String::from_utf8_lossy(&out?.stdout))
+    let out = run(
+        Command::new("nvim")
+            .args([
+                "--clean",
+                "--headless",
+                "--server",
+                &socket,
+                "--remote-expr",
+                &expr,
+            ])
+            .stdin(Stdio::null()),
+        deadline,
+    )?;
+    screen_tail(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn cooling_down(socket: &str) -> bool {
+fn cooling_down(agent: u32) -> bool {
     let Ok(mut timed_out) = TIMED_OUT.lock() else {
         return false;
     };
     timed_out.retain(|(_, at)| at.elapsed() < COOLDOWN);
-    timed_out.iter().any(|(s, _)| s == socket)
+    timed_out.iter().any(|&(pid, _)| pid == agent)
 }
 
 /// The screen's last 40 lines above the blank rows nvim keeps below the cursor.
@@ -69,10 +83,13 @@ fn screen_tail(screen: &str) -> Option<String> {
 
 /// `$NVIM`, which nvim sets for every job in its terminal buffers, and the
 /// job's tty path.
-fn job_env(pid: u32) -> Option<(String, String)> {
-    let out = run(Command::new("ps")
-        .args(["eww", "-o", "tty=,command=", "-p", &pid.to_string()])
-        .stdin(Stdio::null()))?;
+fn job_env(pid: u32, deadline: Instant) -> Option<(String, String)> {
+    let out = run(
+        Command::new("ps")
+            .args(["eww", "-o", "tty=,command=", "-p", &pid.to_string()])
+            .stdin(Stdio::null()),
+        deadline,
+    )?;
     let out = String::from_utf8_lossy(&out.stdout);
     let (tty, rest) = out.trim().split_once(char::is_whitespace)?;
     Some((nvim_socket(rest)?, format!("/dev/{tty}")))
@@ -98,17 +115,20 @@ fn nvim_socket(ps_line: &str) -> Option<String> {
 }
 
 /// Row count of `tty`, i.e. the height of the terminal buffer's screen.
-fn tty_rows(tty: &str) -> Option<usize> {
-    let out = run(Command::new("stty")
-        .arg("size")
-        // O_NOCTTY: opening the agent's pty mustn't make it the sidebar's controlling tty.
-        .stdin(
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NOCTTY)
-                .open(tty)
-                .ok()?,
-        ))?;
+fn tty_rows(tty: &str, deadline: Instant) -> Option<usize> {
+    let out = run(
+        Command::new("stty")
+            .arg("size")
+            // O_NOCTTY: opening the agent's pty mustn't make it the sidebar's controlling tty.
+            .stdin(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NOCTTY)
+                    .open(tty)
+                    .ok()?,
+            ),
+        deadline,
+    )?;
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()?
@@ -117,8 +137,8 @@ fn tty_rows(tty: &str) -> Option<usize> {
         .filter(|&rows| rows > 0)
 }
 
-/// `cmd`'s output if it succeeds within `TIMEOUT`; a busy nvim mustn't stall the sidebar.
-fn run(cmd: &mut Command) -> Option<Output> {
+/// `cmd`'s output if it succeeds before `deadline`; a busy nvim mustn't stall the sidebar.
+fn run(cmd: &mut Command, deadline: Instant) -> Option<Output> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -130,11 +150,10 @@ fn run(cmd: &mut Command) -> Option<Output> {
         let mut buf = Vec::new();
         stdout.read_to_end(&mut buf).map(|_| buf)
     });
-    let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() <= TIMEOUT => {
+            Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             _ => {
@@ -181,7 +200,12 @@ mod tests {
     #[test]
     fn run_reads_output_larger_than_the_pipe_buffer() {
         // Pipe buffers are 64KB; a little past that is enough to block a non-draining reader.
-        let out = run(Command::new("head").args(["-c", "262144", "/dev/zero"])).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let out = run(
+            Command::new("head").args(["-c", "262144", "/dev/zero"]),
+            deadline,
+        )
+        .unwrap();
         assert_eq!(out.stdout.len(), 262_144);
     }
 
@@ -199,12 +223,22 @@ mod tests {
     }
 
     #[test]
+    fn run_gives_up_at_deadline() {
+        let start = Instant::now();
+        assert!(
+            run(
+                Command::new("sleep").arg("5"),
+                start + Duration::from_millis(50)
+            )
+            .is_none()
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn cooling_down_after_timeout() {
-        TIMED_OUT
-            .lock()
-            .unwrap()
-            .push(("/stuck".into(), Instant::now()));
-        assert!(cooling_down("/stuck"));
-        assert!(!cooling_down("/fine"));
+        TIMED_OUT.lock().unwrap().push((u32::MAX, Instant::now()));
+        assert!(cooling_down(u32::MAX));
+        assert!(!cooling_down(u32::MAX - 1));
     }
 }

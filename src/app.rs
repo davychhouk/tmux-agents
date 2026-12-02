@@ -43,11 +43,11 @@ fn next_state(
     prev_state: Option<AgentState>,
     prev_raw: Option<AgentState>,
 ) -> AgentState {
-    use AgentState::{Done, Idle, Working};
+    use AgentState::{Done, Idle, Waiting, Working};
     match raw {
         Idle => match prev_state {
-            Some(Working | Done) if prev_raw == Some(Idle) => Done,
-            Some(s @ (Working | Done)) => s,
+            Some(Working | Waiting | Done) if prev_raw == Some(Idle) => Done,
+            Some(s @ (Working | Waiting | Done)) => s,
             _ => Idle,
         },
         other => other,
@@ -260,9 +260,10 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, interval: Duration) -> io
         let spin = (start.elapsed().as_millis() / 100) as usize;
         terminal.draw(|f| ui::render(f, &agents, &rows, &mut list_state, spin, focused))?;
 
-        let pending_confirmation = agents
-            .iter()
-            .any(|a| a.raw == AgentState::Idle && matches!(a.state, AgentState::Working));
+        let pending_confirmation = agents.iter().any(|a| {
+            a.raw == AgentState::Idle
+                && matches!(a.state, AgentState::Working | AgentState::Waiting)
+        });
         let refresh_interval = if pending_confirmation {
             interval.min(CONFIRM_INTERVAL)
         } else {
@@ -455,6 +456,9 @@ pub(crate) mod tests {
         assert_eq!(next_state(Idle, None, None), Idle); // fresh sidebar
         assert_eq!(next_state(Working, Some(Done), Some(Idle)), Working); // new task clears
         assert_eq!(next_state(Blocked, Some(Working), Some(Working)), Blocked);
+        // Background wait ends with nothing left to do → Done, after the blip hold.
+        assert_eq!(next_state(Idle, Some(Waiting), Some(Waiting)), Waiting);
+        assert_eq!(next_state(Idle, Some(Waiting), Some(Idle)), Done);
     }
 
     #[test]

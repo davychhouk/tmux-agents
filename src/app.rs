@@ -34,10 +34,10 @@ pub enum Row {
     Agent(usize),
 }
 
-/// Idle after Working or Waiting means the agent finished a task → Done. Done
+/// Idle after Working (or Waiting) means the agent finished a task → Done. Done
 /// sticks until the agent starts working again (or blocks). A single-tick Idle
-/// reading right after either is held over instead of flashing Done — a real
-/// stop reads Idle again next tick and confirms the flip.
+/// reading right after Working is held over as Working instead of flashing
+/// Done — a real stop reads Idle again next tick and confirms the flip.
 fn next_state(
     raw: AgentState,
     prev_state: Option<AgentState>,

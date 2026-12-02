@@ -143,7 +143,7 @@ CI on Linux and macOS.
 
 | module        | tests | covers                                                                                                                                        |
 | ------------- | ----: | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `classify.rs` |    73 | working/waiting/blocked/idle from screen text, titles and hook state; screen correcting stale hooks; attributing nvim windows (side by side and stacked) to agents; dialogs, transcript view, wide characters, false positives from quoted text and prose |
+| `classify.rs` |    75 | working/waiting/blocked/idle from screen text, titles and hook state; screen correcting stale hooks; attributing nvim windows (side by side and stacked) to agents; dialogs, transcript view, wide characters, false positives from quoted text and prose |
 | `detect.rs`   |    19 | finding claude/codex in process trees (direct, nested in nvim, via interpreters, both in one pane, agent run as another's tool), `ps` parsing |
 | `app.rs`      |    12 | done debounce, session grouping, j/k selection skipping headers, selection kept across refreshes, each agent's signals in a shared pane, unknown state not marked done, holding state through transcript view |
 | `nvim.rs`     |     8 | trimming the terminal screen to its live tail, reading large RPC output, socket discovery, read deadline, backing off nvims and agents that fail |

@@ -148,8 +148,7 @@ fn is_working(seg: &str) -> bool {
         || timed_interrupt_hint(&low)
 }
 
-/// Claude's live status: the last non-empty line above its input box, in the
-/// same screen region. Higher up it's transcript, which can print anything.
+/// Claude's live status: the last line above its input box; anything higher is transcript.
 fn live_status(pane_text: &str, matches: impl Fn(&str) -> bool) -> bool {
     let tail = tail(pane_text);
     let rules = rule_columns(&tail);
@@ -168,10 +167,17 @@ fn live_status(pane_text: &str, matches: impl Fn(&str) -> bool) -> bool {
     })
 }
 
-/// `✻ Waiting for 1 background agent to finish` as claude's live status: its
-/// turn has ended (Stop already fired) but it resumes when the agent finishes.
+/// `✻ Waiting for 1 background agent to finish`: Stop has fired, but claude resumes after.
 fn waits_on_background(pane_text: &str) -> bool {
     live_status(pane_text, is_background_wait)
+}
+
+/// `✢ Doing… (1m 5s …)`: a reply line can end in `…`, but not with the turn's timer after it.
+fn is_claude_spinner(seg: &str) -> bool {
+    starts_with(seg, CLAUDE_GLYPHS)
+        && seg
+            .split_once("… (")
+            .is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 fn is_background_wait(seg: &str) -> bool {
@@ -358,26 +364,25 @@ fn classify_pane(pane_text: &str, title: &str) -> AgentState {
 ///   prompt is approved;
 /// - a stale working/blocked yields to the idle input box: claude skips its
 ///   Stop hook when the user interrupts with Esc;
-/// - a non-blocked hook yields to claude waiting on a background agent: Stop
-///   fired, but the work isn't over;
-/// - done/idle yields to a spinner as claude's live status: it resumes on its
-///   own after background agents finish, firing no prompt hook.
+/// - a non-blocked hook yields to claude waiting on a background agent;
+/// - done/idle yields to claude's live spinner: it resumes on its own, firing no prompt hook.
 ///
 /// Overrides use the screen-only classifier — the title spinner can keep
 /// running through a mid-turn dialog and would mask it.
 ///
 /// Without a hook, the screen+title classifier decides, holding `held`
 /// (the previous reading) while claude's transcript viewer replaces the
-/// live screen with history.
+/// live screen with history. With one, the viewer holds only a held Waiting:
+/// the hook already says done.
 pub fn resolve_state(text: &str, title: &str, hook: &str, held: Option<AgentState>) -> AgentState {
     use AgentState::{Blocked, Done, Idle, Waiting, Working};
     match hook_state(hook) {
-        Some(state) if is_transcript_view(text) => state,
+        Some(state) if is_transcript_view(text) => held.filter(|s| *s == Waiting).unwrap_or(state),
         Some(state) => match (state, classify(text)) {
             (_, Blocked) => Blocked,
             (Blocked, Working) => Working,
             (Done | Idle | Working, Waiting) => Waiting,
-            (Done | Idle, Working) if live_status(text, is_working) => Working,
+            (Done | Idle, Working) if live_status(text, is_claude_spinner) => Working,
             (Working | Blocked, Idle) if has_input_box(text) => Idle,
             (state, _) => state,
         },
@@ -649,6 +654,31 @@ mod tests {
                 "hook {hook:?}"
             );
         }
+    }
+
+    #[test]
+    fn done_hook_holds_over_reply_line_that_looks_like_work() {
+        for line in ["  · checking remaining files…", "· see above… (and below)"] {
+            let text = format!("{line}\n\n{RULE}\n❯ \n{RULE}");
+            assert_eq!(
+                resolve_state(&text, "", "done", None),
+                AgentState::Done,
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcript_view_holds_waiting_over_done_hook() {
+        let text = "✻ Waiting for 1 background agent to finish\nShowing detailed transcript · ctrl+o to toggle";
+        assert_eq!(
+            resolve_state(text, "", "done", Some(AgentState::Waiting)),
+            AgentState::Waiting
+        );
+        assert_eq!(
+            resolve_state(text, "", "done", Some(AgentState::Working)),
+            AgentState::Done
+        );
     }
 
     #[test]

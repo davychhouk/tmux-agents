@@ -89,10 +89,10 @@ fn parse_ps(out: &str) -> Vec<Proc> {
         .collect()
 }
 
-/// Every agent kind at `root` or below, e.g. claude and codex as two
-/// terminal buffers in one nvim. An agent's own descendants are its tools
+/// Every agent kind at `root` or below with its pid, e.g. claude and codex as
+/// two terminal buffers in one nvim. An agent's own descendants are its tools
 /// (claude running `codex exec`), so the walk stops at each agent.
-pub fn find_agents(procs: &[Proc], root: u32) -> Vec<AgentKind> {
+pub fn find_agents(procs: &[Proc], root: u32) -> Vec<(AgentKind, u32)> {
     let mut found = Vec::new();
     let mut queue = vec![root];
     while let Some(pid) = queue.pop() {
@@ -101,19 +101,42 @@ pub fn find_agents(procs: &[Proc], root: u32) -> Vec<AgentKind> {
             .find(|p| p.pid == pid)
             .and_then(|p| AgentKind::from_command(&p.command))
         {
-            found.push(kind);
+            found.push((kind, pid));
             continue;
         }
         queue.extend(procs.iter().filter(|p| p.ppid == pid).map(|p| p.pid));
     }
     found.sort_unstable();
-    found.dedup();
+    found.dedup_by_key(|&mut (kind, _)| kind);
     found
+}
+
+/// `pid` and its ancestors, nearest first.
+pub fn ancestry(procs: &[Proc], pid: u32) -> Vec<u32> {
+    std::iter::successors(Some(pid), |&pid| {
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.ppid)
+            .filter(|&pp| pp > 1)
+    })
+    .take(64)
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kinds(procs: &[Proc]) -> Vec<AgentKind> {
+        find_agents(procs, 10).into_iter().map(|(k, _)| k).collect()
+    }
+
+    #[test]
+    fn ancestry_walks_up_to_init() {
+        let procs = vec![p(10, 1, "fish"), p(20, 10, "nvim"), p(30, 20, "claude")];
+        assert_eq!(ancestry(&procs, 30), [30, 20, 10]);
+    }
 
     fn p(pid: u32, ppid: u32, command: &str) -> Proc {
         Proc {
@@ -126,13 +149,13 @@ mod tests {
     #[test]
     fn finds_agent_as_pane_root() {
         let procs = vec![p(10, 1, "codex")];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Codex]);
+        assert_eq!(kinds(&procs), [AgentKind::Codex]);
     }
 
     #[test]
     fn finds_direct_child() {
         let procs = vec![p(10, 1, "-fish"), p(20, 10, "claude")];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Claude]);
+        assert_eq!(kinds(&procs), [AgentKind::Claude]);
     }
 
     #[test]
@@ -143,7 +166,7 @@ mod tests {
             p(30, 20, "/bin/fish -c codex"),
             p(40, 30, "codex --model gpt-5"),
         ];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Codex]);
+        assert_eq!(kinds(&procs), [AgentKind::Codex]);
     }
 
     #[test]
@@ -156,10 +179,7 @@ mod tests {
             p(30, 21, "/nix/store/x/libexec/claude"),
             p(31, 21, "/nix/store/y/libexec/bin/codex"),
         ];
-        assert_eq!(
-            find_agents(&procs, 10),
-            [AgentKind::Claude, AgentKind::Codex]
-        );
+        assert_eq!(kinds(&procs), [AgentKind::Claude, AgentKind::Codex]);
     }
 
     #[test]
@@ -171,20 +191,20 @@ mod tests {
             p(30, 20, "zsh -c codex exec 'review'"),
             p(40, 30, "codex exec review"),
         ];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Claude]);
+        assert_eq!(kinds(&procs), [AgentKind::Claude]);
     }
 
     #[test]
     fn same_kind_twice_in_a_pane_is_one_agent() {
         // Both would write the same per-kind hook option; one row.
         let procs = vec![p(10, 1, "nvim"), p(20, 10, "claude"), p(21, 10, "claude")];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Claude]);
+        assert_eq!(kinds(&procs), [AgentKind::Claude]);
     }
 
     #[test]
     fn matches_path_basename() {
         let procs = vec![p(10, 1, "fish"), p(20, 10, "node /Users/x/.bun/bin/claude")];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Claude]);
+        assert_eq!(kinds(&procs), [AgentKind::Claude]);
     }
 
     #[test]
@@ -210,7 +230,7 @@ mod tests {
     #[test]
     fn no_agent() {
         let procs = vec![p(10, 1, "-fish"), p(20, 10, "vim notes.md")];
-        assert_eq!(find_agents(&procs, 10), []);
+        assert_eq!(kinds(&procs), []);
     }
 
     #[test]
@@ -219,14 +239,14 @@ mod tests {
             p(10, 1, "fish"),
             p(20, 10, "node --enable-source-maps /path/to/claude"),
         ];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Claude]);
+        assert_eq!(kinds(&procs), [AgentKind::Claude]);
     }
 
     #[test]
     fn matches_inline_command_flag() {
         // `bash -lc claude`: claude is bash's -c command string, not a path.
         let procs = vec![p(10, 1, "fish"), p(20, 10, "bash -lc claude")];
-        assert_eq!(find_agents(&procs, 10), [AgentKind::Claude]);
+        assert_eq!(kinds(&procs), [AgentKind::Claude]);
     }
 
     #[test]
@@ -234,13 +254,13 @@ mod tests {
         // "codex"/"claude" as a plain argument (not argv0, not an
         // interpreter's script path) must not match.
         let procs = vec![p(10, 1, "fish"), p(20, 10, "cp draft.md codex")];
-        assert_eq!(find_agents(&procs, 10), []);
+        assert_eq!(kinds(&procs), []);
     }
 
     #[test]
     fn ignores_other_subtrees() {
         let procs = vec![p(10, 1, "fish"), p(11, 1, "fish"), p(20, 11, "claude")];
-        assert_eq!(find_agents(&procs, 10), []);
+        assert_eq!(kinds(&procs), []);
     }
 
     #[test]

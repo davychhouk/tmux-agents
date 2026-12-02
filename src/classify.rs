@@ -143,6 +143,16 @@ fn is_working(seg: &str) -> bool {
         || (starts_with(seg, CLAUDE_GLYPHS) && seg.contains('…'))
         || low.ends_with(INTERRUPT)
         || timed_interrupt_hint(&low)
+        || is_background_wait(seg)
+}
+
+/// `✻ Waiting for 1 background agent to finish`: claude's turn has ended
+/// (its Stop hook already fired) but it resumes when the agent finishes.
+fn is_background_wait(seg: &str) -> bool {
+    let low = seg.to_lowercase();
+    starts_with(seg, CLAUDE_GLYPHS)
+        && low.contains("waiting for")
+        && low.contains("background agent")
 }
 
 /// `(<elapsed> • esc to interrupt)`: the status parenthetical opens with the
@@ -317,7 +327,9 @@ fn classify_pane(pane_text: &str, title: &str) -> AgentState {
 /// - a stale blocked yields to visible work: nothing resets the hook once the
 ///   prompt is approved;
 /// - a stale working/blocked yields to the idle input box: claude skips its
-///   Stop hook when the user interrupts with Esc.
+///   Stop hook when the user interrupts with Esc;
+/// - done/idle yields to claude waiting on a background agent: Stop fired,
+///   but the work isn't over.
 ///
 /// Overrides use the screen-only classifier — the title spinner can keep
 /// running through a mid-turn dialog and would mask it.
@@ -326,12 +338,13 @@ fn classify_pane(pane_text: &str, title: &str) -> AgentState {
 /// (the previous reading) while claude's transcript viewer replaces the
 /// live screen with history.
 pub fn resolve_state(text: &str, title: &str, hook: &str, held: Option<AgentState>) -> AgentState {
-    use AgentState::{Blocked, Idle, Working};
+    use AgentState::{Blocked, Done, Idle, Working};
     match hook_state(hook) {
         Some(state) if is_transcript_view(text) => state,
         Some(state) => match (state, classify(text)) {
             (_, Blocked) => Blocked,
             (Blocked, Working) => Working,
+            (Done | Idle, Working) if segs(text).iter().any(|s| is_background_wait(s)) => Working,
             (Working | Blocked, Idle) if has_input_box(text) => Idle,
             (state, _) => state,
         },
@@ -377,10 +390,14 @@ fn live_footer<'a>(lines: &'a [&'a str]) -> impl Iterator<Item = &'a &'a str> {
     lines.iter().rev().filter(|l| !l.trim().is_empty()).take(3)
 }
 
-fn classify(pane_text: &str) -> AgentState {
+fn segs(pane_text: &str) -> Vec<String> {
     let tail = tail(pane_text);
     let rules = rule_columns(&tail);
-    let segs: Vec<String> = tail.iter().flat_map(|l| segments(l, &rules)).collect();
+    tail.iter().flat_map(|l| segments(l, &rules)).collect()
+}
+
+fn classify(pane_text: &str) -> AgentState {
+    let segs = segs(pane_text);
 
     if segs.iter().any(|s| is_blocked(s)) {
         return AgentState::Blocked;
@@ -554,6 +571,39 @@ mod tests {
             resolve_state(&idle_box(), "", "working", None),
             AgentState::Idle
         );
+    }
+
+    fn background_wait_box() -> String {
+        format!(
+            "● Started the review.\n\n✻ Waiting for 1 background agent to finish\n\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ auto mode on (shift+tab to cycle)"
+        )
+    }
+
+    #[test]
+    fn resolve_background_wait_overrides_done_and_idle_hooks() {
+        for hook in ["done", "idle", "working", ""] {
+            assert_eq!(
+                resolve_state(&background_wait_box(), "", hook, None),
+                AgentState::Working,
+                "hook {hook:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_done_hook_holds_after_background_wait_ends() {
+        assert_eq!(
+            resolve_state(&idle_box(), "", "done", None),
+            AgentState::Done
+        );
+    }
+
+    #[test]
+    fn idle_on_prose_mentioning_background_agents() {
+        let text =
+            format!("It shows Waiting for 1 background agent to finish.\n\n{RULE}\n❯ \n{RULE}");
+        assert_eq!(resolve_state(&text, "", "done", None), AgentState::Done);
+        assert_eq!(classify(&text), AgentState::Idle);
     }
 
     #[test]

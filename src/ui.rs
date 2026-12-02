@@ -20,6 +20,7 @@ fn state_style(state: AgentState, spin: usize) -> (char, Style) {
             SPINNER[spin % SPINNER.len()],
             Style::default().fg(Color::Yellow),
         ),
+        AgentState::Waiting => ('◷', Style::default().fg(Color::Cyan)),
         AgentState::Blocked => (
             '?',
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),

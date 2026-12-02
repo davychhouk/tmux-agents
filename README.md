@@ -1,8 +1,8 @@
 # tmux-agents
 
 Sidebar showing the status of AI coding agents (claude, codex) across all
-tmux sessions. Working / blocked / done / idle, color-coded. Jump to any agent's
-pane. Ratatui, single binary, no daemon.
+tmux sessions. Working / waiting / blocked / done / idle, color-coded. Jump
+to any agent's pane. Ratatui, single binary, no daemon.
 
 <img width="3017" height="1888" alt="image" src="https://github.com/user-attachments/assets/6146312f-e16a-45d7-9c95-9e268575f8f4" />
 
@@ -23,8 +23,9 @@ Prebuilt binaries are published for macOS and Linux on x86_64 and arm64.
 - **Agent detection**: finds claude and codex in any tmux session or window,
   including agents started through `node`/`bun`/shell wrappers or inside nvim
   terminals, and both when they share one pane.
-- **Live status**: each agent shows as working (animated spinner), blocked
-  (`?`, waiting on you), done (`✓`, finished a task), or idle (`○`).
+- **Live status**: each agent shows as working (animated spinner), waiting
+  (`◷`, on its background agents), blocked (`?`, waiting on you), done (`✓`,
+  finished a task), or idle (`○`).
 - **Accurate state detection**: uses the agent's own hooks when set up, then
   its terminal title, then what's on screen, and the screen corrects hooks
   that went stale. Short idle blips while working are smoothed out so nothing
@@ -105,6 +106,7 @@ or state files; the sidebar keeps runtime state in memory.
     ├── app.rs         # Polling loop, selection, debounce, jump behavior
     ├── classify.rs    # Pane text/title/hook state -> agent state
     ├── detect.rs      # Process snapshot and descendant agent detection
+    ├── nvim.rs        # Reading agents' nvim terminal buffers over RPC
     ├── tmux.rs        # tmux command wrapper and pane parsing
     ├── toggle.rs      # Sidebar spawn, collapse/expand, close, follow
     └── ui.rs          # Expanded list and collapsed icon-strip rendering
@@ -141,9 +143,10 @@ CI on Linux and macOS.
 
 | module        | tests | covers                                                                                                                                        |
 | ------------- | ----: | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `classify.rs` |    65 | working/blocked/idle from screen text, titles and hook state; screen correcting stale hooks; attributing nvim windows (side by side and stacked) to agents; dialogs, transcript view, wide characters, false positives from quoted text and prose |
-| `detect.rs`   |    15 | finding claude/codex in process trees (direct, nested in nvim, via interpreters, both in one pane, agent run as another's tool), `ps` parsing |
+| `classify.rs` |    75 | working/waiting/blocked/idle from screen text, titles and hook state; screen correcting stale hooks; attributing nvim windows (side by side and stacked) to agents; dialogs, transcript view, wide characters, false positives from quoted text and prose |
+| `detect.rs`   |    19 | finding claude/codex in process trees (direct, nested in nvim, via interpreters, both in one pane, agent run as another's tool), `ps` parsing |
 | `app.rs`      |    12 | done debounce, session grouping, j/k selection skipping headers, selection kept across refreshes, each agent's signals in a shared pane, unknown state not marked done, holding state through transcript view |
+| `nvim.rs`     |     8 | trimming the terminal screen to its live tail, reading large RPC output, socket discovery, read deadline, backing off nvims and agents that fail |
 | `toggle.rs`   |     4 | finding the sidebar pane, collapse/expand width, default collapsed width per side                                                             |
 | `ui.rs`       |     4 | highlight only while focused, collapsed-mode selection, title cleanup                                                                         |
 | `tmux.rs`     |     2 | parsing `list-panes` output                                                                                                                   |
@@ -174,18 +177,19 @@ Current numbers:
 
 | file          | lines  | functions |
 | ------------- | -----: | --------: |
-| `classify.rs` |  99.6% |    100.0% |
-| `ui.rs`       |  94.7% |    100.0% |
-| `detect.rs`   |  93.1% |     96.8% |
-| `app.rs`      |  62.7% |     68.3% |
-| `toggle.rs`   |  37.3% |     56.3% |
+| `classify.rs` |  99.5% |    100.0% |
+| `detect.rs`   |  95.0% |     97.8% |
+| `ui.rs`       |  94.2% |    100.0% |
+| `nvim.rs`     |  68.3% |     75.9% |
+| `app.rs`      |  57.9% |     60.9% |
 | `tmux.rs`     |  39.3% |     35.7% |
+| `toggle.rs`   |  37.3% |     56.3% |
 | `main.rs`     |   0.0% |      0.0% |
-| **total**     |  81.0% |     88.6% |
+| **total**     |  79.9% |     87.3% |
 
 The pure logic (state detection, process detection, rendering) is nearly
-fully covered. The low numbers are the tmux side: the event loop, tmux
-commands, and CLI dispatch.
+fully covered. The low numbers are the tmux and nvim side: the event loop,
+tmux commands, nvim RPC calls, and CLI dispatch.
 
 ## Release
 
@@ -219,25 +223,27 @@ Polls `tmux list-panes -a`, walks each pane's process tree for claude/codex
 (including inside nvim terminals; an agent's own child processes are its
 tools, not more agents), falls back to spotting codex's "OpenAI Codex"
 banner on screen, and classifies each agent into
-working / blocked / idle. An agent that goes from working to idle shows as
-done (green) until it starts working again. The switch to done waits for a
-second idle reading, so a brief pause mid-task doesn't flash done.
+working / waiting / blocked / idle. An agent that goes from working or
+waiting to idle shows as done (green) until it starts working again. The
+switch to done waits for a second idle reading, so a brief pause mid-task
+doesn't flash done.
 
 Per agent, signals are consulted in order:
 
 1. **Hook state** — `@agent_state_claude` / `@agent_state_codex`, else the
    shared `@agent_state` pane option, pushed by the agent's own lifecycle
    hooks (see below). Trusted unless the screen clearly contradicts it: a
-   live dialog means blocked, and visible work or an idle input box clears a
-   stale working/blocked.
+   live dialog means blocked, visible work or an idle input box clears a
+   stale working/blocked, and claude's live status line shows a wait on
+   background agents or a turn it resumed on its own.
 2. **Pane title (OSC)** — a leading braille spinner frame means working;
    codex titles a pending approval "Action Required". Ignored in a pane
    shared by two agents.
 3. **Screen scraping** — `capture-pane` tail matched against live UI shapes
-   (spinners, interrupt hints, dialog choices/footers). An agent inside nvim
-   reads its own terminal buffer instead, over nvim's RPC socket (`$NVIM`),
-   so a hidden buffer still has a screen. Claude's `ctrl+o` transcript view
-   keeps the last known state.
+   (spinners, interrupt hints, dialog choices/footers, claude's background
+   agent wait). An agent inside nvim reads its own terminal buffer instead,
+   over nvim's RPC socket (`$NVIM`), so a hidden buffer still has a screen.
+   Claude's `ctrl+o` transcript view keeps the last known state.
 
 ### Hook integration (optional, most accurate)
 
@@ -262,17 +268,18 @@ other.
 
 Without per-agent hooks, each agent's screen comes from its own nvim
 terminal buffer, visible or not. If nvim can't be reached (`nvim` not on the
-sidebar's `PATH`, or busy past 300ms), the screen still works when each agent
-is visible in its own nvim window: the pane is cut at nvim's window separators and each
-window is claimed by its agent's prompt line (claude's input box, dialog or
-transcript view; codex's `›` composer or banner). Side-by-side windows
-(`:vsplit`) always work; stacked ones (`:split`) need `laststatus=3` (a
-single global statusline, e.g. lualine's `globalstatus`), which draws a `─`
-row between them. With `laststatus=2` each window's own statusline separates
-them and can't be told apart from content. A window that's hidden or covered
-(another tab, a floating window) gives no screen evidence, so that agent
-shows idle rather than the other agent's state. The pane title never counts
-in a shared pane.
+sidebar's `PATH`, or the read takes over 300ms; a failed read isn't retried
+for 10s), the screen still works when each agent is visible in its own nvim
+window: the pane is cut at nvim's window separators and each window is
+claimed by its agent's prompt line (claude's input box, dialog or transcript
+view; codex's `›` composer or banner). Side-by-side windows (`:vsplit`)
+always work; stacked ones (`:split`) need `laststatus=3` (a single global
+statusline, e.g. lualine's `globalstatus`), which draws a `─` row between
+them. With `laststatus=2` each window's own statusline separates them and
+can't be told apart from content. A window that's hidden or covered (another
+tab, a floating window) gives no screen evidence, so that agent shows idle
+rather than the other agent's state. The pane title never counts in a shared
+pane.
 
 | event                                           | state                                                 |
 | ----------------------------------------------- | ----------------------------------------------------- |
@@ -291,10 +298,12 @@ Hooks can go stale (claude skips `Stop` when you interrupt with Esc), so the
 screen still corrects them when it's clear: a dialog on screen means blocked,
 visible work clears a stale blocked, and claude's empty input box with no
 work showing clears a stale working or blocked. Claude's "Waiting for N
-background agent(s) to finish" status, right above its input box, overrides
-done or idle, since its Stop hook fires before the background work ends. A hidden nvim buffer is
-read over RPC, so this works there too; when no screen can be read at all,
-the hook is trusted as is.
+background agent(s) to finish" status, right above its input box, shows as
+waiting over any hook but blocked, since its Stop hook fires before the
+background work ends; a spinner there clears a stale done or idle, since
+claude resumes on its own when that work ends. A hidden nvim buffer is read
+over RPC, so this works there too; when no screen can be read at all, the
+hook is trusted as is.
 
 ## Support
 

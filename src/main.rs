@@ -1,6 +1,7 @@
 mod app;
 mod classify;
 mod detect;
+mod nvim;
 mod tmux;
 mod toggle;
 mod ui;

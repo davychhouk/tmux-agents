@@ -9,8 +9,8 @@ use ratatui::crossterm::execute;
 use ratatui::widgets::ListState;
 
 use crate::classify::{AgentState, agent_regions, resolve_state};
-use crate::detect::{AgentKind, find_agents, ps_snapshot};
-use crate::{tmux, toggle, ui};
+use crate::detect::{AgentKind, find_agents, nvim_chain, ps_snapshot};
+use crate::{nvim, tmux, toggle, ui};
 
 /// Cap on how long the Working→Done debounce (see `next_state`) can lag a
 /// slow user-configured `@agents-interval` — an agent awaiting its second
@@ -120,12 +120,30 @@ fn refresh(
     let panes = tmux::list_panes()?;
     let procs = ps_snapshot()?;
     let own = std::env::var("TMUX_PANE").unwrap_or_default();
+    let panes: Vec<_> = panes
+        .into_iter()
+        .filter(|p| p.id != own)
+        .filter_map(|pane| {
+            let text = tmux::capture(&pane.id).ok()?;
+            let found = find_agents(&procs, pane.pid);
+            Some((pane, text, found))
+        })
+        .collect();
+    // Inside nvim, the agent's own terminal buffer beats tmux's view of the pane.
+    let lookups: Vec<_> = panes
+        .iter()
+        .flat_map(|(pane, _, found)| {
+            found.iter().filter_map(|&(_, pid)| {
+                let pid = pid?;
+                let (nvim, chain) = nvim_chain(&procs, pane.pid, pid)?;
+                Some((pid, nvim, chain))
+            })
+        })
+        .collect();
+    let nvim_screens = nvim::screens(&lookups);
     let mut agents = Vec::new();
-    for pane in panes.into_iter().filter(|p| p.id != own) {
-        let Ok(text) = tmux::capture(&pane.id) else {
-            continue;
-        };
-        let mut kinds = find_agents(&procs, pane.pid);
+    for (pane, text, found) in panes {
+        let mut kinds: Vec<AgentKind> = found.iter().map(|&(k, _)| k).collect();
         if kinds.is_empty() {
             kinds.extend(AgentKind::from_pane_text(&text));
         }
@@ -137,8 +155,16 @@ fn refresh(
         };
         for &kind in &kinds {
             let id = format!("{}/{}", pane.id, kind.label());
+            let nvim_screen = found
+                .iter()
+                .find(|&&(k, _)| k == kind)
+                .and_then(|&(_, pid)| nvim_screens.get(&pid?));
+            let mut signals = signals(&pane, kind, &kinds, &text, &regions);
+            if let Some(screen) = nvim_screen {
+                signals.1 = screen;
+            }
             let (raw, state) = evaluate(
-                signals(&pane, kind, &kinds, &text, &regions),
+                signals,
                 prev_states.get(&id).copied(),
                 prev_raw.get(&id).copied(),
             );

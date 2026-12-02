@@ -31,7 +31,7 @@ Prebuilt binaries are published for macOS and Linux on x86_64 and arm64.
   flashes "done" mid-task.
 - **Shared panes**: claude and codex in one pane (e.g. two nvim terminal
   windows) each get their own row and status, read from per-agent hooks or
-  from each agent's own nvim window on screen.
+  from each agent's own nvim terminal buffer, even while it's hidden.
 - **Grouped by session**: agents listed under their tmux session, with window
   name and pane title.
 - **Jump to agent**: `Enter` switches to the agent's session, window and pane,
@@ -234,10 +234,10 @@ Per agent, signals are consulted in order:
    codex titles a pending approval "Action Required". Ignored in a pane
    shared by two agents.
 3. **Screen scraping** — `capture-pane` tail matched against live UI shapes
-   (spinners, interrupt hints, dialog choices/footers). Side-by-side nvim
-   windows are read as separate regions; in a shared pane each agent reads
-   only its own window, side by side or stacked. Claude's `ctrl+o` transcript
-   view keeps the last known state.
+   (spinners, interrupt hints, dialog choices/footers). An agent inside nvim
+   reads its own terminal buffer instead, over nvim's RPC socket (`$NVIM`),
+   so a hidden buffer still has a screen. Claude's `ctrl+o` transcript view
+   keeps the last known state.
 
 ### Hook integration (optional, most accurate)
 
@@ -260,8 +260,10 @@ nvim): they share `$TMUX_PANE`, so they'd overwrite each other's
 to switch: the sidebar then knows the shared `@agent_state` belongs to the
 other.
 
-Without per-agent hooks, the screen still works when each agent is visible
-in its own nvim window: the pane is cut at nvim's window separators and each
+Without per-agent hooks, each agent's screen comes from its own nvim
+terminal buffer, visible or not. If nvim can't be reached (`nvim` not on the
+sidebar's `PATH`, or busy past 300ms), the screen still works when each agent
+is visible in its own nvim window: the pane is cut at nvim's window separators and each
 window is claimed by its agent's prompt line (claude's input box, dialog or
 transcript view; codex's `›` composer or banner). Side-by-side windows
 (`:vsplit`) always work; stacked ones (`:split`) need `laststatus=3` (a
@@ -288,8 +290,11 @@ notification only fires after about 6 seconds without typing.
 Hooks can go stale (claude skips `Stop` when you interrupt with Esc), so the
 screen still corrects them when it's clear: a dialog on screen means blocked,
 visible work clears a stale blocked, and claude's empty input box with no
-work showing clears a stale working or blocked. When the agent isn't visible
-(e.g. a hidden nvim buffer), the hook is trusted as is.
+work showing clears a stale working or blocked. Claude's "Waiting for N
+background agent(s) to finish" status, right above its input box, overrides
+done or idle, since its Stop hook fires before the background work ends. A hidden nvim buffer is
+read over RPC, so this works there too; when no screen can be read at all,
+the hook is trusted as is.
 
 ## Support
 

@@ -144,6 +144,7 @@ CI on Linux and macOS.
 | ------------- | ----: | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `classify.rs` |    73 | working/waiting/blocked/idle from screen text, titles and hook state; screen correcting stale hooks; attributing nvim windows (side by side and stacked) to agents; dialogs, transcript view, wide characters, false positives from quoted text and prose |
 | `detect.rs`   |    19 | finding claude/codex in process trees (direct, nested in nvim, via interpreters, both in one pane, agent run as another's tool), `ps` parsing |
+| `nvim.rs`     |     8 | trimming the terminal screen to its live tail, reading large RPC output, socket discovery, read deadline, backing off nvims and agents that fail |
 | `app.rs`      |    12 | done debounce, session grouping, j/k selection skipping headers, selection kept across refreshes, each agent's signals in a shared pane, unknown state not marked done, holding state through transcript view |
 | `toggle.rs`   |     4 | finding the sidebar pane, collapse/expand width, default collapsed width per side                                                             |
 | `ui.rs`       |     4 | highlight only while focused, collapsed-mode selection, title cleanup                                                                         |

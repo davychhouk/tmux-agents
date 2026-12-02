@@ -253,7 +253,7 @@ fn is_hrule(seg: &str) -> bool {
 }
 
 fn tail(pane_text: &str) -> Vec<&str> {
-    let lines: Vec<&str> = pane_text.lines().collect();
+    let lines: Vec<&str> = pane_text.trim_end().lines().collect();
     lines[lines.len().saturating_sub(TAIL_LINES)..].to_vec()
 }
 
@@ -552,6 +552,16 @@ mod tests {
         // Esc skips claude's Stop hook, so the hook still says working.
         assert_eq!(
             resolve_state(&idle_box(), "", "working", None),
+            AgentState::Idle
+        );
+    }
+
+    #[test]
+    fn resolve_interrupted_turn_reads_idle_above_terminal_padding() {
+        // An nvim terminal buffer keeps blank rows below the input box.
+        let padded = format!("{}{}", idle_box(), "\n".repeat(TAIL_LINES + 5));
+        assert_eq!(
+            resolve_state(&padded, "", "working", None),
             AgentState::Idle
         );
     }

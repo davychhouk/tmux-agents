@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -7,33 +8,62 @@ use std::time::{Duration, Instant};
 
 /// Budget for one agent's whole read: `ps`, `stty` and the nvim RPC together.
 const TIMEOUT: Duration = Duration::from_millis(300);
-/// How long an agent whose read timed out is left alone, so a stuck nvim or pty can't stall every tick.
+/// How long a failed read is not retried, so a stuck nvim or a missing `nvim` can't cost every tick.
 const COOLDOWN: Duration = Duration::from_secs(10);
-/// Agents whose read timed out, with when.
-static TIMED_OUT: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
+/// Pids not to read for now, with when they failed: an nvim that timed out
+/// (all its agents wait), or an agent whose read failed fast.
+static SKIPPED: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
 
 // Not in std; values from the platform headers. Elsewhere no flag: a wrong bit means another flag.
 #[cfg(target_os = "macos")]
 const O_NOCTTY: i32 = 0x20000;
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 const O_NOCTTY: i32 = 0o400;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
 const O_NOCTTY: i32 = 0;
+
+/// Each lookup's screen, keyed by agent pid. Read in parallel so a refresh
+/// costs one read, not one per agent. A lookup is (agent, its nvim, chain).
+pub fn screens(lookups: &[(u32, u32, Vec<u32>)]) -> HashMap<u32, String> {
+    std::thread::scope(|s| {
+        let reads: Vec<_> = lookups
+            .iter()
+            .map(|(agent, nvim, chain)| (*agent, s.spawn(move || screen(*agent, *nvim, chain))))
+            .collect();
+        reads
+            .into_iter()
+            .filter_map(|(agent, read)| Some((agent, read.join().ok()??)))
+            .collect()
+    })
+}
 
 /// Last 40 lines of the nvim terminal buffer running `agent`: its own screen,
 /// readable even while the buffer is hidden (#21). `chain` is the agent and
 /// its ancestors; the buffer's job may be a shell above the agent.
-pub fn screen(agent: u32, chain: &[u32]) -> Option<String> {
-    if cooling_down(agent) {
+fn screen(agent: u32, nvim: u32, chain: &[u32]) -> Option<String> {
+    if skipped(agent) || skipped(nvim) {
         return None;
     }
     let deadline = Instant::now() + TIMEOUT;
     let screen = read_screen(agent, chain, deadline);
     if screen.is_none()
-        && Instant::now() >= deadline
-        && let Ok(mut timed_out) = TIMED_OUT.lock()
+        && let Ok(mut skip) = SKIPPED.lock()
     {
-        timed_out.push((agent, Instant::now()));
+        let culprit = if Instant::now() >= deadline {
+            nvim
+        } else {
+            agent
+        };
+        skip.push((culprit, Instant::now()));
     }
     screen
 }
@@ -66,12 +96,12 @@ fn read_screen(agent: u32, chain: &[u32], deadline: Instant) -> Option<String> {
     screen_tail(&String::from_utf8_lossy(&out.stdout))
 }
 
-fn cooling_down(agent: u32) -> bool {
-    let Ok(mut timed_out) = TIMED_OUT.lock() else {
+fn skipped(pid: u32) -> bool {
+    let Ok(mut skip) = SKIPPED.lock() else {
         return false;
     };
-    timed_out.retain(|(_, at)| at.elapsed() < COOLDOWN);
-    timed_out.iter().any(|&(pid, _)| pid == agent)
+    skip.retain(|(_, at)| at.elapsed() < COOLDOWN);
+    skip.iter().any(|&(p, _)| p == pid)
 }
 
 /// The screen's last 40 lines above the blank rows nvim keeps below the cursor.
@@ -200,7 +230,8 @@ mod tests {
     #[test]
     fn run_reads_output_larger_than_the_pipe_buffer() {
         // Pipe buffers are 64KB; a little past that is enough to block a non-draining reader.
-        let deadline = Instant::now() + TIMEOUT;
+        // Generous deadline: this tests draining, not speed.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let out = run(
             Command::new("head").args(["-c", "262144", "/dev/zero"]),
             deadline,
@@ -236,9 +267,18 @@ mod tests {
     }
 
     #[test]
-    fn cooling_down_after_timeout() {
-        TIMED_OUT.lock().unwrap().push((u32::MAX, Instant::now()));
-        assert!(cooling_down(u32::MAX));
-        assert!(!cooling_down(u32::MAX - 1));
+    fn skipped_after_failure() {
+        SKIPPED.lock().unwrap().push((u32::MAX, Instant::now()));
+        assert!(skipped(u32::MAX));
+        assert!(!skipped(u32::MAX - 1));
+    }
+
+    #[test]
+    fn fast_failure_skips_the_agent_not_its_nvim() {
+        // No such process: ps fails fast.
+        let (agent, nvim) = (u32::MAX - 2, u32::MAX - 3);
+        assert_eq!(screen(agent, nvim, &[agent]), None);
+        assert!(skipped(agent));
+        assert!(!skipped(nvim));
     }
 }

@@ -120,12 +120,29 @@ fn refresh(
     let panes = tmux::list_panes()?;
     let procs = ps_snapshot()?;
     let own = std::env::var("TMUX_PANE").unwrap_or_default();
+    let panes: Vec<_> = panes
+        .into_iter()
+        .filter(|p| p.id != own)
+        .filter_map(|pane| {
+            let text = tmux::capture(&pane.id).ok()?;
+            let found = find_agents(&procs, pane.pid);
+            Some((pane, text, found))
+        })
+        .collect();
+    // Inside nvim, the agent's own terminal buffer beats tmux's view of the pane.
+    let lookups: Vec<_> = panes
+        .iter()
+        .flat_map(|(pane, _, found)| {
+            found.iter().filter_map(|&(_, pid)| {
+                let pid = pid?;
+                let (nvim, chain) = nvim_chain(&procs, pane.pid, pid)?;
+                Some((pid, nvim, chain))
+            })
+        })
+        .collect();
+    let nvim_screens = nvim::screens(&lookups);
     let mut agents = Vec::new();
-    for pane in panes.into_iter().filter(|p| p.id != own) {
-        let Ok(text) = tmux::capture(&pane.id) else {
-            continue;
-        };
-        let found = find_agents(&procs, pane.pid);
+    for (pane, text, found) in panes {
         let mut kinds: Vec<AgentKind> = found.iter().map(|&(k, _)| k).collect();
         if kinds.is_empty() {
             kinds.extend(AgentKind::from_pane_text(&text));
@@ -138,14 +155,12 @@ fn refresh(
         };
         for &kind in &kinds {
             let id = format!("{}/{}", pane.id, kind.label());
-            // Inside nvim, the agent's own terminal buffer beats tmux's view of the pane.
             let nvim_screen = found
                 .iter()
                 .find(|&&(k, _)| k == kind)
-                .and_then(|&(_, pid)| pid)
-                .and_then(|pid| nvim::screen(pid, &nvim_chain(&procs, pane.pid, pid)?));
+                .and_then(|&(_, pid)| nvim_screens.get(&pid?));
             let mut signals = signals(&pane, kind, &kinds, &text, &regions);
-            if let Some(screen) = &nvim_screen {
+            if let Some(screen) = nvim_screen {
                 signals.1 = screen;
             }
             let (raw, state) = evaluate(

@@ -118,25 +118,23 @@ pub fn find_agents(procs: &[Proc], root: u32) -> Vec<(AgentKind, Option<u32>)> {
     agents
 }
 
-/// `agent` and its ancestors up to the pane's `root`, if an nvim sits between
-/// them: the agent runs in one of that nvim's terminal buffers. An nvim above
-/// the pane (tmux started inside nvim) doesn't count.
-pub fn nvim_chain(procs: &[Proc], root: u32, agent: u32) -> Option<Vec<u32>> {
+/// The nearest nvim above `agent`, and the agent's ancestry up to the pane's
+/// `root`, if that nvim sits between them: the agent runs in one of its
+/// terminal buffers. An nvim above the pane (tmux started inside nvim) doesn't count.
+pub fn nvim_chain(procs: &[Proc], root: u32, agent: u32) -> Option<(u32, Vec<u32>)> {
     let mut chain = ancestry(procs, agent);
     chain.truncate(chain.iter().position(|&pid| pid == root)? + 1);
-    chain[1..]
-        .iter()
-        .any(|&pid| {
-            procs.iter().any(|p| {
-                p.pid == pid
-                    && p.command
-                        .split_whitespace()
-                        .next()
-                        .and_then(|argv0| argv0.rsplit('/').next())
-                        .is_some_and(|name| name.starts_with("nvim"))
-            })
+    let nvim = chain[1..].iter().copied().find(|&pid| {
+        procs.iter().any(|p| {
+            p.pid == pid
+                && p.command
+                    .split_whitespace()
+                    .next()
+                    .and_then(|argv0| argv0.rsplit('/').next())
+                    .is_some_and(|name| name.starts_with("nvim"))
         })
-        .then_some(chain)
+    })?;
+    Some((nvim, chain))
 }
 
 /// `pid` and its ancestors, nearest first.
@@ -170,7 +168,11 @@ mod tests {
             p(30, 21, "fish"),
             p(40, 30, "claude"),
         ];
-        assert_eq!(nvim_chain(&procs, 10, 40), Some(vec![40, 30, 21, 20, 10]));
+        // Nearest nvim: the --embed server that owns the terminal buffers.
+        assert_eq!(
+            nvim_chain(&procs, 10, 40),
+            Some((21, vec![40, 30, 21, 20, 10]))
+        );
     }
 
     #[test]

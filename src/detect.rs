@@ -133,7 +133,7 @@ pub fn nvim_chain(procs: &[Proc], root: u32, agent: u32) -> Option<Vec<u32>> {
                         .split_whitespace()
                         .next()
                         .and_then(|argv0| argv0.rsplit('/').next())
-                        == Some("nvim")
+                        .is_some_and(|name| name.starts_with("nvim"))
             })
         })
         .then_some(chain)
@@ -165,8 +165,8 @@ mod tests {
         let procs = vec![
             p(5, 1, "tmux"),
             p(10, 5, "fish"),
-            p(20, 10, "nvim"),
-            p(21, 20, "/nix/store/x/bin/nvim --embed"),
+            p(20, 10, "/opt/nvim.appimage"),
+            p(21, 20, "/opt/nvim.appimage --embed"),
             p(30, 21, "fish"),
             p(40, 30, "claude"),
         ];

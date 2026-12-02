@@ -1,14 +1,30 @@
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_millis(300);
+/// How long an nvim that timed out is left alone, so a stuck one can't stall every tick.
+const COOLDOWN: Duration = Duration::from_secs(10);
+/// Sockets of nvims that timed out, with when.
+static TIMED_OUT: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+// Not in std; values from the platform headers.
+#[cfg(target_os = "macos")]
+const O_NOCTTY: i32 = 0x20000;
+#[cfg(not(target_os = "macos"))]
+const O_NOCTTY: i32 = 0o400;
 
 /// Last 40 lines of the nvim terminal buffer running `agent`: its own screen,
 /// readable even while the buffer is hidden (#21). `chain` is the agent and
 /// its ancestors; the buffer's job may be a shell above the agent.
 pub fn screen(agent: u32, chain: &[u32]) -> Option<String> {
     let (socket, tty) = job_env(agent)?;
+    if cooling_down(&socket) {
+        return None;
+    }
     let rows = tty_rows(&tty)?;
     let pids = chain
         .iter()
@@ -19,6 +35,7 @@ pub fn screen(agent: u32, chain: &[u32]) -> Option<String> {
     let expr = format!(
         r#"luaeval("(function(pids, rows) for _, b in ipairs(vim.api.nvim_list_bufs()) do if vim.tbl_contains(pids, vim.b[b].terminal_job_pid) then return table.concat(vim.api.nvim_buf_get_lines(b, -rows - 1, -1, false), '\\n') end end return '' end)(_A[1], _A[2])", [[{pids}], {rows}])"#
     );
+    let start = Instant::now();
     let out = run(Command::new("nvim")
         .args([
             "--clean",
@@ -28,8 +45,19 @@ pub fn screen(agent: u32, chain: &[u32]) -> Option<String> {
             "--remote-expr",
             &expr,
         ])
-        .stdin(Stdio::null()))?;
-    screen_tail(&String::from_utf8_lossy(&out.stdout))
+        .stdin(Stdio::null()));
+    if out.is_none() && start.elapsed() >= TIMEOUT {
+        TIMED_OUT.lock().ok()?.push((socket, Instant::now()));
+    }
+    screen_tail(&String::from_utf8_lossy(&out?.stdout))
+}
+
+fn cooling_down(socket: &str) -> bool {
+    let Ok(mut timed_out) = TIMED_OUT.lock() else {
+        return false;
+    };
+    timed_out.retain(|(_, at)| at.elapsed() < COOLDOWN);
+    timed_out.iter().any(|(s, _)| s == socket)
 }
 
 /// The screen's last 40 lines above the blank rows nvim keeps below the cursor.
@@ -46,17 +74,41 @@ fn job_env(pid: u32) -> Option<(String, String)> {
         .args(["eww", "-o", "tty=,command=", "-p", &pid.to_string()])
         .stdin(Stdio::null()))?;
     let out = String::from_utf8_lossy(&out.stdout);
-    let mut words = out.split_whitespace();
-    let tty = format!("/dev/{}", words.next()?);
-    let socket = words.find_map(|t| t.strip_prefix("NVIM="))?;
-    Some((socket.to_string(), tty))
+    let (tty, rest) = out.trim().split_once(char::is_whitespace)?;
+    Some((nvim_socket(rest)?, format!("/dev/{tty}")))
+}
+
+/// The `NVIM=` socket in `ps eww` output. Arguments and environment come
+/// space-joined and unquoted, so a value may hold spaces and another value
+/// may contain `NVIM=`: the last candidate that names an existing socket wins.
+fn nvim_socket(ps_line: &str) -> Option<String> {
+    let words: Vec<&str> = ps_line.split(' ').collect();
+    (0..words.len()).rev().find_map(|i| {
+        let first = words[i].strip_prefix("NVIM=")?;
+        (i + 1..=words.len()).find_map(|end| {
+            let path = std::iter::once(first)
+                .chain(words[i + 1..end].iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            std::fs::metadata(&path)
+                .is_ok_and(|m| m.file_type().is_socket())
+                .then_some(path)
+        })
+    })
 }
 
 /// Row count of `tty`, i.e. the height of the terminal buffer's screen.
 fn tty_rows(tty: &str) -> Option<usize> {
     let out = run(Command::new("stty")
         .arg("size")
-        .stdin(std::fs::File::open(tty).ok()?))?;
+        // O_NOCTTY: opening the agent's pty mustn't make it the sidebar's controlling tty.
+        .stdin(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOCTTY)
+                .open(tty)
+                .ok()?,
+        ))?;
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()?
@@ -80,15 +132,17 @@ fn run(cmd: &mut Command) -> Option<Output> {
     });
     let start = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().ok()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() <= TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
-        if start.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
     };
     let stdout = reader.join().ok()?.ok()?;
     status.success().then_some(Output {
@@ -126,7 +180,31 @@ mod tests {
 
     #[test]
     fn run_reads_output_larger_than_the_pipe_buffer() {
-        let out = run(Command::new("head").args(["-c", "1000000", "/dev/zero"])).unwrap();
-        assert_eq!(out.stdout.len(), 1_000_000);
+        // Pipe buffers are 64KB; a little past that is enough to block a non-draining reader.
+        let out = run(Command::new("head").args(["-c", "262144", "/dev/zero"])).unwrap();
+        assert_eq!(out.stdout.len(), 262_144);
+    }
+
+    #[test]
+    fn nvim_socket_picks_existing_socket_with_spaces() {
+        let dir = std::env::temp_dir().join(format!("tmux agents {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("nvim sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let sock = sock.to_str().unwrap();
+        let line = format!("claude --resume FOO=x NVIM=/nope NVIM={sock} TERM=xterm-256color");
+        assert_eq!(nvim_socket(&line).as_deref(), Some(sock));
+        assert_eq!(nvim_socket("claude FOO=x NVIM=/nope TERM=xterm"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cooling_down_after_timeout() {
+        TIMED_OUT
+            .lock()
+            .unwrap()
+            .push(("/stuck".into(), Instant::now()));
+        assert!(cooling_down("/stuck"));
+        assert!(!cooling_down("/fine"));
     }
 }
